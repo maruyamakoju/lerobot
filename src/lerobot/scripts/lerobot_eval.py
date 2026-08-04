@@ -217,8 +217,12 @@ def rollout(
     """
     assert isinstance(policy, nn.Module), "Policy must be a PyTorch nn module."
 
-    # Reset the policy and environments.
+    # Reset the policy, its processors and the environments. The processors matter: steps that latch
+    # per-episode state (e.g. LingBot-VA's episode action anchor) would otherwise carry the previous
+    # batch of episodes' value into this one. ``SyncInferenceEngine`` already does this on the robot.
     policy.reset()
+    preprocessor.reset()
+    postprocessor.reset()
     observation, info = env.reset(seed=seeds)
     if render_callback is not None:
         render_callback(env)
