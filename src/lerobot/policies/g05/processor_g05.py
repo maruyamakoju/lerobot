@@ -617,7 +617,13 @@ class G05NormalizationClampStep(ProcessorStep):
 @dataclass
 @ProcessorStepRegistry.register(name="g05_stepwise_unnormalizer")
 class G05StepwiseUnnormalizerStep(UnnormalizerProcessorStep):
-    """Apply the checkpoint's action-timestep statistics to queued single actions."""
+    """Apply the checkpoint's action-timestep statistics to queued single actions.
+
+    Superseded by `G05StepwiseWindowStep`, which achieves the same result around a standard
+    `unnormalizer_processor` step. Kept registered so checkpoints published before that change
+    still deserialize: their `policy_postprocessor.json` names this step, and a registry name
+    is as load-bearing as a config field once it ships in a checkpoint.
+    """
 
     n_action_steps: int = 1
     _action_index: int = field(default=0, init=False, repr=False)
@@ -655,6 +661,83 @@ class G05StepwiseUnnormalizerStep(UnnormalizerProcessorStep):
 
     def get_config(self) -> dict[str, Any]:
         return {**super().get_config(), "n_action_steps": self.n_action_steps}
+
+
+@dataclass
+@ProcessorStepRegistry.register(name="g05_stepwise_window")
+class G05StepwiseWindowStep(ProcessorStep):
+    """Apply a checkpoint's per-timestep action statistics to single queued actions.
+
+    Used as a pair around a standard `unnormalizer_processor`. The instance placed *before* it
+    expands a single queued action across the checkpoint's action window, so every row meets its
+    own timestep statistics; the instance placed *after* it (built with `source=` pointing at the
+    first) keeps the row matching the queue position and advances that position.
+
+    This exists so the exported pipeline contains a standard `unnormalizer_processor`:
+    `lerobot-train` keys its fine-tune processor overrides by registry name, so the previous
+    `G05StepwiseUnnormalizerStep` — a subclass, and therefore exported under a g05-specific name —
+    made those overrides fail to resolve and killed every fine-tune before step 0.
+
+    `source` is a live reference and is not serializable; `reconcile_g05_processors` re-establishes
+    it after a pipeline is loaded from disk, the same way the shared code reconnects
+    relative/absolute action steps.
+    """
+
+    n_action_steps: int = 1
+    window_size: int = 1
+    gather: bool = False
+    source: G05StepwiseWindowStep | None = field(default=None, repr=False, compare=False)
+    _index: int = field(default=0, init=False, repr=False)
+    _expanded: bool = field(default=False, init=False, repr=False)
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        return self._gather(transition) if self.gather else self._expand(transition)
+
+    def _expand(self, transition: EnvTransition) -> EnvTransition:
+        self._expanded = False
+        action = transition.get(TransitionKey.ACTION)
+        if not isinstance(action, torch.Tensor) or self.window_size <= 1:
+            return transition
+        # A full chunk already carries one row per timestep; only a single queued action
+        # (as popped by `select_action`) has to be broadcast across the window.
+        if action.ndim > 2 or action.ndim < 2 or action.shape[-2] == self.window_size:
+            return transition
+        self._expanded = True
+        transition = transition.copy()
+        transition[TransitionKey.ACTION] = action.unsqueeze(-2).expand(
+            *action.shape[:-1], self.window_size, action.shape[-1]
+        )
+        return transition
+
+    def _gather(self, transition: EnvTransition) -> EnvTransition:
+        source = self.source
+        if source is None or not source._expanded:
+            return transition
+        action = transition.get(TransitionKey.ACTION)
+        if not isinstance(action, torch.Tensor) or action.ndim < 2:
+            return transition
+        index = source._index % min(source.n_action_steps, source.window_size)
+        transition = transition.copy()
+        transition[TransitionKey.ACTION] = action[..., index, :]
+        source._index = (source._index + 1) % source.n_action_steps
+        source._expanded = False
+        return transition
+
+    def reset(self) -> None:
+        self._index = 0
+        self._expanded = False
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "n_action_steps": self.n_action_steps,
+            "window_size": self.window_size,
+            "gather": self.gather,
+        }
 
 
 @dataclass
@@ -805,6 +888,71 @@ def _project_stats(
     return result
 
 
+def _action_window_size(stats: dict[str, dict[str, torch.Tensor]] | None) -> int:
+    """Number of action timesteps carried by the checkpoint's statistics (1 if per-dimension)."""
+    for value in ((stats or {}).get(ACTION) or {}).values():
+        tensor = torch.as_tensor(value)
+        if tensor.ndim >= 2:
+            return int(tensor.shape[-2])
+    return 1
+
+
+def _reproject_caller_supplied_norm_stats(
+    config: G05Config,
+    step: NormalizerProcessorStep | UnnormalizerProcessorStep,
+) -> None:
+    """Re-apply G0.5's embodiment projection to normalization stats injected by a caller.
+
+    ``lerobot-train`` rebuilds the (un)normalizer for a fine-tune from ``dataset.meta.stats``
+    and ``config.normalization_mapping``, both expressed in the dataset's *raw* joint space.
+    G0.5's (un)normalizer runs after `G05EmbodimentProjectionStep`, so those stats arrive at
+    the wrong width and `normalization_mapping` is IDENTITY, which silently turns off the
+    normalization the pretrained weights depend on. Rebuild what
+    `make_g05_pre_post_processors` would have produced for the same stats, so a fine-tune
+    normalizes identically to a from-scratch run on that dataset.
+
+    A plain `from_pretrained` supplies no stats and loads already-projected ones from the
+    checkpoint state file; those are detected by width and left untouched.
+    """
+    widths = {OBS_STATE: config.policy_state_dim, ACTION: config.policy_action_dim}
+    projected_types = {OBS_STATE: FeatureType.STATE, ACTION: FeatureType.ACTION}
+    present = {key: feature for key, feature in step.features.items() if key in widths}
+    if not present:
+        return
+
+    def is_raw_width(key: str, stat_name: str, value: Any) -> bool:
+        # `count` is a scalar sample count, not a per-dimension statistic.
+        if stat_name == "count":
+            return False
+        tensor = torch.as_tensor(value)
+        return tensor.ndim > 0 and tensor.shape[-1] != widths[key]
+
+    needs_projection = any(tuple(feature.shape) != (widths[key],) for key, feature in present.items()) or any(
+        is_raw_width(key, stat_name, value)
+        for key in present
+        for stat_name, value in (step.stats or {}).get(key, {}).items()
+    )
+    if not needs_projection:
+        return
+
+    mode = _normalization_mode(config)
+    if mode is NormalizationMode.QUANTILES and step.stats:
+        for key in present:
+            if key in step.stats and not {"q01", "q99"} <= set(step.stats[key]):
+                raise ValueError(f"{key} requires real q01/q99 statistics; min/max must not be substituted.")
+
+    step.stats = _project_stats(config, step.stats)
+    for key in present:
+        step.features[key] = PolicyFeature(type=projected_types[key], shape=(widths[key],))
+    step.norm_map = {
+        FeatureType.STATE: mode,
+        FeatureType.ACTION: mode,
+        FeatureType.VISUAL: NormalizationMode.IDENTITY,
+    }
+    # Rebuild the cached tensor stats from the projected values.
+    step.to(device=step.device, dtype=step.dtype)
+
+
 def reconcile_g05_processors(
     config: G05Config,
     preprocessor: PolicyProcessorPipeline,
@@ -814,6 +962,9 @@ def reconcile_g05_processors(
     re-apply the live `runtime_system` override to a pipeline loaded from a saved
     checkpoint, since that pipeline's `G05TokenizerStep` otherwise keeps whatever
     system mode was active when the checkpoint's pipeline JSON was exported.
+
+    Also re-projects caller-supplied normalization stats (see
+    `_reproject_caller_supplied_norm_stats`).
     """
     camera_key = config.cot_bbox_camera or (config.camera_order[0] if config.camera_order else None)
     for step in preprocessor.steps:
@@ -821,6 +972,19 @@ def reconcile_g05_processors(
             step.camera_key = camera_key
         if isinstance(step, G05TokenizerStep):
             step.policy_config["runtime_system"] = config.runtime_system
+        if isinstance(step, NormalizerProcessorStep):
+            _reproject_caller_supplied_norm_stats(config, step)
+    for step in postprocessor.steps:
+        if isinstance(step, UnnormalizerProcessorStep):
+            _reproject_caller_supplied_norm_stats(config, step)
+    # `G05StepwiseWindowStep.source` is a live reference that cannot be serialized; rebuild it,
+    # mirroring how the shared code reconnects relative/absolute action steps after loading.
+    window_steps = [step for step in postprocessor.steps if isinstance(step, G05StepwiseWindowStep)]
+    expand_step = next((step for step in window_steps if not step.gather), None)
+    if expand_step is not None:
+        for step in window_steps:
+            if step.gather and step.source is None:
+                step.source = expand_step
     return preprocessor, postprocessor
 
 
@@ -959,21 +1123,34 @@ def make_g05_pre_post_processors(
         to_transition=batch_to_transition,
         to_output=transition_to_batch,
     )
-    unnormalizer_cls = (
-        G05StepwiseUnnormalizerStep if config.use_stepwise_action_norm else UnnormalizerProcessorStep
-    )
-    unnormalizer_kwargs = {
-        "features": {ACTION: policy_features[ACTION]},
-        "norm_map": {FeatureType.ACTION: mode},
-        "stats": projected_stats,
-    }
+    # A stepwise checkpoint carries per-timestep action statistics. Rather than subclassing the
+    # unnormalizer (which would export under a g05-specific registry name and break
+    # `lerobot-train`'s fine-tune overrides), bracket a *standard* unnormalizer with a
+    # window expand/gather pair.
+    output_steps: list[ProcessorStep] = []
+    expand_step: G05StepwiseWindowStep | None = None
     if config.use_stepwise_action_norm:
-        unnormalizer_kwargs["n_action_steps"] = config.n_action_steps
-    output_steps: list[ProcessorStep] = [
-        unnormalizer_cls(
-            **unnormalizer_kwargs,
+        expand_step = G05StepwiseWindowStep(
+            n_action_steps=config.n_action_steps,
+            window_size=_action_window_size(projected_stats),
         )
-    ]
+        output_steps.append(expand_step)
+    output_steps.append(
+        UnnormalizerProcessorStep(
+            features={ACTION: policy_features[ACTION]},
+            norm_map={FeatureType.ACTION: mode},
+            stats=projected_stats,
+        )
+    )
+    if expand_step is not None:
+        output_steps.append(
+            G05StepwiseWindowStep(
+                n_action_steps=expand_step.n_action_steps,
+                window_size=expand_step.window_size,
+                gather=True,
+                source=expand_step,
+            )
+        )
     if config.normalization_mode == "z_score_tail_mixed":
         output_steps.append(G05TailNormalizationStep(inverse=True, stats=projected_stats or {}))
     output_steps.append(
